@@ -8,6 +8,17 @@ from flask import Flask, jsonify, render_template, request
 
 from storage import HandoverError, Store
 
+# Errors that mean "conflicts with the current state; safe to retry later"
+# rather than "the request itself is malformed".
+_CONFLICT_CODES = {
+    "quota_exceeded",
+    "name_conflict",
+    "project_busy",
+    "accounting_failed",
+    "accounting_unstable",
+    "verification_failed",
+}
+
 
 def create_app() -> Flask:
     app = Flask(__name__)
@@ -44,13 +55,28 @@ def create_app() -> Flask:
                         "details": exc.details,
                     }
                 ),
-                409 if exc.code in {"quota_exceeded", "name_conflict"} else 400,
+                409 if exc.code in _CONFLICT_CODES else 400,
             )
         return jsonify(result)
 
     @app.get("/api/events")
     def api_events():
         return jsonify({"events": store.events()})
+
+    @app.errorhandler(HandoverError)
+    def handover_error(exc: HandoverError):
+        # e.g. a project that cannot be fully accounted while listing
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "code": exc.code,
+                    "message": exc.message,
+                    "details": exc.details,
+                }
+            ),
+            500,
+        )
 
     @app.errorhandler(404)
     def not_found(_err):

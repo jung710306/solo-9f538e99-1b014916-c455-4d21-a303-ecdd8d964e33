@@ -18,10 +18,23 @@ seeded demo data. It verifies:
   8. concurrency: two handovers racing for the same source directory, one
      wins and the other fails cleanly
   9. unsafe path components are rejected
+ 10. mid-walk source modification is re-accounted at commit time
+ 11. trees whose full path exceeds PATH_MAX are accounted per-inode and
+     survive handover to a longer-named project with hard links intact
+ 12. an unreadable subdirectory fails accounting loudly: the handover is
+     rejected before the rename and usage is never silently under-counted
+ 13. post-rename verification failure rolls the directory back to the source
+ 14. if the rollback itself fails, the error reports the confirmable
+     location of the directory and asks for a manual check
+ 15. while a large directory is being verified, a small handover between two
+     other projects completes first; a request touching the busy target is
+     told to retry, and after the state settles quota is re-evaluated
 """
 
 from __future__ import annotations
 
+import errno
+import json
 import os
 import sys
 import tempfile
@@ -34,6 +47,8 @@ from storage import HandoverError, Store, account_tree  # noqa: E402
 
 PASS = 0
 FAIL = 0
+
+PATH_MAX = 4096
 
 
 def check(label: str, condition: bool, detail: str = "") -> None:
@@ -66,11 +81,77 @@ def new_store(root: str, quotas: dict | None = None) -> Store:
     os.makedirs(os.path.join(root, "projects"), exist_ok=True)
     cfg = os.path.join(root, "config")
     os.makedirs(cfg, exist_ok=True)
-    import json
-
     with open(os.path.join(cfg, "quotas.json"), "w", encoding="utf-8") as fh:
         json.dump(quotas or {}, fh)
     return Store(root=root)
+
+
+# ----------------------------------------------------------- deep-tree utils
+# Trees whose full path exceeds PATH_MAX cannot be created or accessed via
+# normal path strings; every operation names one component relative to an
+# open directory fd (openat-style), exactly like the storage layer's walk.
+
+def deep_open(root: str, parts: list[str]) -> int:
+    """Open root/parts[0]/.../parts[-1] component by component; returns fd."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    for part in parts:
+        nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+        os.close(fd)
+        fd = nxt
+    return fd
+
+
+def deep_mkdirs(root: str, parts: list[str]) -> None:
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    finally:
+        os.close(fd)
+
+
+def deep_write(root: str, parts: list[str], name: str, size: int, tag: str) -> None:
+    fd = deep_open(root, parts)
+    try:
+        fdo = os.open(name, os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=fd)
+        try:
+            line = f"t:{tag}\n".encode()
+            left = size
+            while left:
+                chunk = line[: min(left, len(line))]
+                os.write(fdo, chunk)
+                left -= len(chunk)
+        finally:
+            os.close(fdo)
+    finally:
+        os.close(fd)
+
+
+def deep_link(root_a: str, parts_a: list[str], name_a: str,
+              root_b: str, parts_b: list[str], name_b: str) -> None:
+    fd_a = deep_open(root_a, parts_a)
+    try:
+        fd_b = deep_open(root_b, parts_b)
+        try:
+            os.link(name_a, name_b, src_dir_fd=fd_a, dst_dir_fd=fd_b)
+        finally:
+            os.close(fd_b)
+    finally:
+        os.close(fd_a)
+
+
+def deep_stat(root: str, parts: list[str], name: str):
+    fd = deep_open(root, parts)
+    try:
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    finally:
+        os.close(fd)
 
 
 # --------------------------------------------------------------------- tests
@@ -331,8 +412,11 @@ def test_race_same_source(root: str) -> None:
         th.join(timeout=10)
     check("恰好一个成功", outcomes.count("x:ok") + outcomes.count("y:ok") == 1,
           str(outcomes))
-    check("另一个干净失败（directory_not_found）",
-          "x:directory_not_found" in outcomes or "y:directory_not_found" in outcomes,
+    # The loser either finds the directory gone, or is told the project is
+    # busy and to retry — both are clean, loss-free outcomes.
+    check("另一个干净失败（directory_not_found / project_busy）",
+          any(o.endswith(":directory_not_found") or o.endswith(":project_busy")
+              for o in outcomes),
           str(outcomes))
     landed = [t for t in ("x", "y") if os.path.isdir(
         os.path.join(root, "projects", t, "hot"))]
@@ -386,6 +470,301 @@ def test_concurrent_modification_revalidation(root: str) -> None:
           store.project_detail("t")["usage_bytes"] == expected)
 
 
+def test_deep_tree_beyond_path_max(root: str) -> None:
+    print("\n[11] 深目录（全路径超 PATH_MAX）移交到名字更长的项目")
+    long_name = "project-target-" + "long" * 40  # 175 chars, one component
+    store = new_store(root, quotas={"src": 10 ** 9, long_name: 10 ** 9})
+    ps = os.path.join(root, "projects", "src")
+    pt = os.path.join(root, "projects", long_name)
+    deep_parent = os.path.join(ps, "deep")
+    os.makedirs(deep_parent, exist_ok=True)
+    os.makedirs(os.path.join(pt, "anchor"), exist_ok=True)
+
+    # Pick a depth where the source path still fits PATH_MAX but the path
+    # inside the longer-named target does not (the original failure mode).
+    comp = lambda i: ("d" * 100) + f"{i:04d}"  # noqa: E731
+    parts: list[str] = []
+    while True:
+        parts = parts + [comp(len(parts))]
+        dst_len = len(os.path.join(pt, "deep", *parts, "payload.bin"))
+        if dst_len > PATH_MAX:
+            break
+    src_file = os.path.join(deep_parent, *parts, "payload.bin")
+    dst_file = os.path.join(pt, "deep", *parts, "payload.bin")
+    check("源侧全路径仍可按路径访问（< PATH_MAX）",
+          len(src_file) < PATH_MAX, f"len={len(src_file)}")
+    check("目标侧全路径超出 PATH_MAX", len(dst_file) > PATH_MAX,
+          f"len={len(dst_file)}")
+
+    deep_mkdirs(deep_parent, parts)
+    deep_write(deep_parent, parts, "payload.bin", 6_000, "deep-payload")
+    # A second hard link to the same inode inside the deep tree.
+    deep_link(deep_parent, parts, "payload.bin", deep_parent, parts, "payload-link.bin")
+    # A cross-project hard link: target already owns this inode via anchor/.
+    write(os.path.join(pt, "anchor", "shared.bin"), 4_000, "shared")
+    deep_link(pt, ["anchor"], "shared.bin", deep_parent, parts, "anchor-link.bin")
+
+    ino_before = deep_stat(deep_parent, parts, "payload.bin").st_ino
+    before = account_tree(deep_parent)
+    check("深树可按 inode 去重计费：2 个唯一 inode",
+          before.unique_inodes == 2, f"got {before.unique_inodes}")
+    check("深树文件条目 = 3", before.file_entries == 3,
+          f"got {before.file_entries}")
+    check("深树用量 = 6000 + 4000", before.usage_bytes == 10_000,
+          f"got {before.usage_bytes}")
+
+    result = store.handover("src", long_name, "deep")
+    check("移交成功（旧实现在此 500 或误判复核失败）",
+          result["status"] == "ok")
+    check("共享 inode（anchor-link）未重复计费",
+          result["shared_inodes"] == 1 and result["shared_bytes"] == 4_000,
+          f"shared={result['shared_inodes']}/{result['shared_bytes']}")
+    check("实际增量 = 6000（payload）+ 0（shared 已有）",
+          result["delta_bytes"] == 6_000, str(result["delta_bytes"]))
+
+    moved = account_tree(os.path.join(pt, "deep"))
+    check("移交后深树用量不变", moved.usage_bytes == before.usage_bytes,
+          f"{moved.usage_bytes} != {before.usage_bytes}")
+    check("移交后深树条目数不变", moved.file_entries == 3,
+          str(moved.file_entries))
+    st_after = deep_stat(os.path.join(pt, "deep"), parts, "payload.bin")
+    check("移动后 inode 不变（硬链接保留）", st_after.st_ino == ino_before)
+    check("深树内硬链接计数仍为 2", st_after.st_nlink == 2)
+    check("跨项目链接在深树内仍有效",
+          deep_stat(os.path.join(pt, "deep"), parts, "anchor-link.bin").st_nlink == 2)
+    # Sanity: the moved file really is beyond path-based reach now.
+    check("目标侧路径确实无法按全路径 stat（ENAMETOOLONG）",
+          not os.path.exists(dst_file))
+    try:
+        os.lstat(dst_file)
+        check("lstat 超长路径应抛 ENAMETOOLONG", False)
+    except OSError as exc:
+        check("lstat 超长路径应抛 ENAMETOOLONG",
+              exc.errno == errno.ENAMETOOLONG, f"errno={exc.errno}")
+    detail = store.project_detail(long_name)
+    check("目标项目用量 = anchor(4000) + deep 增量(6000)",
+          detail["usage_bytes"] == 10_000, f"got {detail['usage_bytes']}")
+    check("来源项目 deep 已移走",
+          not os.path.exists(os.path.join(ps, "deep")))
+
+
+def test_unreadable_subdir_rejects(root: str) -> None:
+    print("\n[12] 读不到的子目录：核算失败即拒绝，不少计用量")
+    store = new_store(root, quotas={"s": 10 ** 9, "t": 10 ** 9})
+    ps = os.path.join(root, "projects", "s")
+    pt = os.path.join(root, "projects", "t")
+    write(os.path.join(ps, "pack", "good.bin"), 5_000, "good")
+    write(os.path.join(ps, "pack", "locked", "secret.bin"), 9_000, "secret")
+    os.makedirs(os.path.join(pt, "placeholder"), exist_ok=True)
+
+    # Simulate an unreadable subdirectory (chmod 000 does not stop root,
+    # so the storage layer's dir hook raises EACCES like the kernel would).
+    def deny_locked(path: str) -> None:
+        if path.rstrip(os.sep).endswith("locked"):
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+    store.dir_open_hook = deny_locked
+    try:
+        store.handover("s", "t", "pack")
+        check("读不全应拒绝移交", False)
+    except HandoverError as exc:
+        check("错误码 = accounting_failed", exc.code == "accounting_failed",
+              exc.code)
+    check("来源 pack 原样保留",
+          os.path.isdir(os.path.join(ps, "pack"))
+          and os.path.exists(os.path.join(ps, "pack", "locked", "secret.bin")))
+    check("目标未新增 pack", not os.path.exists(os.path.join(pt, "pack")))
+    check("失败事件已记录",
+          any(e["status"] == "failed" and e["code"] == "accounting_failed"
+              for e in store.events()))
+
+    # Usage reporting must fail loudly too, never silently under-count.
+    try:
+        store.project_detail("s")
+        check("项目用量读不全应报错而非少计", False)
+    except HandoverError as exc:
+        check("项目用量读不全应报错而非少计",
+              exc.code == "accounting_failed", exc.code)
+    entry = next(p for p in store.overview() if p["name"] == "s")
+    check("overview 标记核算失败而非展示偏低用量",
+          entry.get("error") == "accounting_failed"
+          and entry.get("usage_bytes") is None,
+          str(entry.get("error")))
+
+    # Restore readability: the handover goes through and bills everything.
+    store.dir_open_hook = None
+    result = store.handover("s", "t", "pack")
+    check("恢复可读后移交成功", result["status"] == "ok")
+    check("全部字节（含此前读不到的 9000）都计入增量",
+          result["delta_bytes"] == 14_000, str(result["delta_bytes"]))
+
+
+def test_verification_failure_rolls_back(root: str) -> None:
+    print("\n[13] 复核失败：目录移回来源项目")
+    store = new_store(root, quotas={"s": 10 ** 9, "t": 10 ** 9})
+    ps = os.path.join(root, "projects", "s")
+    pt = os.path.join(root, "projects", "t")
+    write(os.path.join(ps, "pack", "f.bin"), 5_000, "f")
+    os.makedirs(os.path.join(pt, "placeholder"), exist_ok=True)
+
+    def tamper_after_rename(dst_root: str) -> None:
+        # Out-of-band change landing in the target right after the rename.
+        write(os.path.join(dst_root, "pack", "stowaway.bin"), 1_234, "stow")
+
+    store.verification_callback = tamper_after_rename
+    try:
+        store.handover("s", "t", "pack")
+        check("复核不一致应失败", False)
+    except HandoverError as exc:
+        check("错误码 = verification_failed",
+              exc.code == "verification_failed", exc.code)
+        check("已回滚（rolled_back=True）",
+              exc.details.get("rolled_back") is True, str(exc.details))
+        check("无需人工核查标记",
+              exc.details.get("manual_check_required") is False)
+    check("目录已移回来源项目",
+          os.path.isdir(os.path.join(ps, "pack"))
+          and os.path.exists(os.path.join(ps, "pack", "f.bin")))
+    check("目标项目不再持有 pack", not os.path.exists(os.path.join(pt, "pack")))
+    check("失败事件已记录",
+          any(e["status"] == "failed" and e["code"] == "verification_failed"
+              for e in store.events()))
+
+
+def test_rollback_failure_reports_location(root: str) -> None:
+    print("\n[14] 复核失败且移不回去：报告可确认归属，提示人工核查")
+    store = new_store(root, quotas={"s": 10 ** 9, "t": 10 ** 9})
+    ps = os.path.join(root, "projects", "s")
+    pt = os.path.join(root, "projects", "t")
+    write(os.path.join(ps, "pack", "f.bin"), 5_000, "f")
+    os.makedirs(os.path.join(pt, "placeholder"), exist_ok=True)
+
+    def tamper_and_block(dst_root: str) -> None:
+        write(os.path.join(dst_root, "pack", "stowaway.bin"), 1_234, "stow")
+        # A same-named *file* at the source makes the rollback rename fail.
+        with open(os.path.join(ps, "pack"), "wb") as fh:
+            fh.write(b"blocker")
+
+    store.verification_callback = tamper_and_block
+    try:
+        store.handover("s", "t", "pack")
+        check("复核不一致应失败", False)
+    except HandoverError as exc:
+        check("错误码 = verification_failed",
+              exc.code == "verification_failed", exc.code)
+        check("回滚失败（rolled_back=False）",
+              exc.details.get("rolled_back") is False, str(exc.details))
+        check("标记需要人工核查",
+              exc.details.get("manual_check_required") is True)
+        check("报告可确认归属 = target",
+              exc.details.get("directory_location") == "target",
+              str(exc.details))
+        check("消息提示人工核查", "人工核查" in exc.message, exc.message)
+    check("目录物理上仍在接手方",
+          os.path.isdir(os.path.join(pt, "pack"))
+          and os.path.exists(os.path.join(pt, "pack", "f.bin")))
+    check("来源侧只有占位阻塞文件（目录未回来）",
+          os.path.isfile(os.path.join(ps, "pack")))
+
+
+def test_interleaved_handover_during_verification(root: str) -> None:
+    print("\n[15] 交错移交：复核大目录时小目录先行，忙项目提示重试")
+    big_bytes = 300 * 4_096          # 1_228_800
+    xt_bytes = 7_000
+    quotas = {
+        "bigsrc": 10 ** 9,
+        # Fits big exactly, but not big + xt: proves the retried request is
+        # quota-checked against the settled state.
+        "tgt": big_bytes + xt_bytes - 1,
+        "x": 10 ** 9,
+        "y": 10 ** 9,
+    }
+    store = new_store(root, quotas=quotas)
+    p_big = os.path.join(root, "projects", "bigsrc")
+    p_tgt = os.path.join(root, "projects", "tgt")
+    p_x = os.path.join(root, "projects", "x")
+    p_y = os.path.join(root, "projects", "y")
+    big = os.path.join(p_big, "big")
+    os.makedirs(big, exist_ok=True)
+    for i in range(300):
+        write(os.path.join(big, f"f{i:04d}.bin"), 4_096, f"big{i}")
+    write(os.path.join(p_x, "xt", "xt.bin"), xt_bytes, "xt")
+    write(os.path.join(p_x, "xy", "xy.bin"), 2_000, "xy")
+    os.makedirs(os.path.join(p_tgt, "placeholder"), exist_ok=True)
+    os.makedirs(os.path.join(p_y, "placeholder"), exist_ok=True)
+
+    big_verifying = threading.Event()
+    release_big = threading.Event()
+    big_done = threading.Event()
+    errors: list[BaseException] = []
+
+    def hold_verification(root_path: str) -> None:
+        if os.path.basename(root_path.rstrip(os.sep)) == "tgt":
+            big_verifying.set()
+            release_big.wait(timeout=15)
+
+    store.verification_callback = hold_verification
+
+    def big_job() -> None:
+        try:
+            store.handover("bigsrc", "tgt", "big")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            big_done.set()
+
+    t = threading.Thread(target=big_job)
+    t.start()
+    check("大目录已进入复核阶段", big_verifying.wait(timeout=5))
+
+    # A request touching the busy target is told to retry, fast.
+    start = time.monotonic()
+    try:
+        store.handover("x", "tgt", "xt")
+        busy_code = None
+    except HandoverError as exc:
+        busy_code = exc.code
+    elapsed = time.monotonic() - start
+    check("涉及复核中项目的请求立即提示重试（project_busy）",
+          busy_code == "project_busy" and elapsed < 5,
+          f"code={busy_code} elapsed={elapsed:.2f}s")
+    check("xt 仍留在 x（未被移动）", os.path.isdir(os.path.join(p_x, "xt")))
+
+    # A small handover between two other projects completes first, even
+    # though x also has a pending handover destined for the busy target.
+    small = store.handover("x", "y", "xy")
+    check("小目录 x→y 在大目录复核期间先完成", small["status"] == "ok")
+    check("xy 已落入 y", os.path.isdir(os.path.join(p_y, "xy")))
+    check("大目录复核仍未结束（未被小移交干扰）", not big_done.is_set())
+
+    release_big.set()
+    t.join(timeout=20)
+    check("大目录移交线程正常结束", not t.is_alive())
+    check("并发过程无异常", not errors, str(errors))
+    check("big 已落入 tgt", os.path.isdir(os.path.join(p_tgt, "big")))
+
+    # Retrying the busy request now re-evaluates quota against the settled
+    # state (big has landed), so it is rejected as over-quota.
+    try:
+        store.handover("x", "tgt", "xt")
+        check("落定后重试应按新盘面核定配额（应超额拒绝）", False)
+    except HandoverError as exc:
+        check("落定后重试按新盘面核定配额（quota_exceeded）",
+              exc.code == "quota_exceeded", exc.code)
+        check("核定基准含已落定的 big（current=1228800）",
+              exc.details.get("current_usage_bytes") == big_bytes,
+              str(exc.details))
+    check("xt 仍留在 x", os.path.isdir(os.path.join(p_x, "xt")))
+
+    successes = [e for e in store.events() if e["status"] == "success"]
+    check("事件顺序：xy 先于 big 完成",
+          [e["directory"] for e in successes] == ["xy", "big"],
+          str([e["directory"] for e in successes]))
+    check("project_busy 已记录为失败事件",
+          any(e["status"] == "failed" and e["code"] == "project_busy"
+              for e in store.events()))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="artifact-selftest-") as tmp:
         tests = [
@@ -399,6 +778,11 @@ def main() -> int:
             test_race_same_source,
             test_unsafe_names,
             test_concurrent_modification_revalidation,
+            test_deep_tree_beyond_path_max,
+            test_unreadable_subdir_rejects,
+            test_verification_failure_rolls_back,
+            test_rollback_failure_reports_location,
+            test_interleaved_handover_during_verification,
         ]
         for idx, fn in enumerate(tests):
             case_root = os.path.join(tmp, f"case{idx}")
